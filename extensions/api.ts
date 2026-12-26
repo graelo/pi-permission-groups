@@ -251,6 +251,16 @@ export type ReviewOptions = {
   signal?: AbortSignal;
 };
 
+export type BashApprovalInspector = (
+  ui: Pick<ExtensionUIContext, "custom">,
+  call: Readonly<{ id: string; command: string }>,
+  signal: AbortSignal,
+) => Promise<void>;
+
+export type PermissionGroupsReadyAPI = PolicyRegistrationAPI & {
+  registerBashInspector(inspect: BashApprovalInspector): void;
+};
+
 export type PolicyRegistrationAPI = {
   registerType<TCompiled = unknown, TInput = unknown>(definition: PolicyTypeDefinition<TCompiled, TInput>): void;
   registerTypes(definitions: readonly PolicyTypeDefinition<any, any>[]): void;

@@ -9,7 +9,7 @@ import { Container, isKeyRepeat, matchesKey, Text, truncateToWidth, visibleWidth
 import { Type, type TSchema } from "typebox";
 import { createBashToolDefinition, createPowerShellToolDefinition, SettingsManager, createEditToolDefinition, createWriteToolDefinition, createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, detectSupportedImageMimeTypeFromFile, formatReadLineRange, ToolExecutionComponent, type EditToolDetails, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolDefinition, type ToolInfo, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { applySessionRuleUpdate, emptySessionRules, inspectProjectPolicyLoosening, isRecord, loadPolicy, pathSubject, PolicyConfigurationError, ProjectPolicyLooseningError, saveTrustedProjectHashes, supportsPathRules, type Policy, type ProjectPolicyLooseningInspection, type SandboxPolicy } from "./policy.ts";
-import { _registerEventPayload, _resetRegistryForReload, _setActiveRuntimeState, _setEnforcementRefresher, _setReviewRunner, getEnforcement, listReviewers, listSlashCommands, listTypes, registrationAPI, type PermissionDecisionEvent, type PermissionDecisionSource, type ReviewChainResult, type ReviewContext, type ReviewerDefinition, type ReviewOptions, type ReviewOutcome, type ReviewRequest, type SlashCommandDefinition } from "./api.ts";
+import { _registerEventPayload, _resetRegistryForReload, _setActiveRuntimeState, _setEnforcementRefresher, _setReviewRunner, getEnforcement, listReviewers, listSlashCommands, listTypes, registrationAPI, type BashApprovalInspector, type PermissionGroupsReadyAPI, type PermissionDecisionEvent, type PermissionDecisionSource, type ReviewChainResult, type ReviewContext, type ReviewerDefinition, type ReviewOptions, type ReviewOutcome, type ReviewRequest, type SlashCommandDefinition } from "./api.ts";
 import { createAiReviewer, createAiReviewerSlashCommand, extractAiReviewerRecords, AI_REVIEWER_DETAILS_KEY, AiReviewerWidgetController, notifyAiReviewerResult, renderAiReviewerToolResultComponent, resolveAiReviewerDisplayModel, type AiReviewerConfig, type AiReviewerResultRecord, type AiReviewerWidgetEvent } from "./ai-reviewer.ts";
 
 import { notifyAiReviewerWidget, requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals, type ApprovalRequest, type CanonicalLeaseRequest, type FilesystemPromptCapabilities, type ScopedApprovalReply } from "./approval-relay.ts";
@@ -427,8 +427,14 @@ function cropPreviewLines(
 }
 
 function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessionDescription: string,
-  promptChoices: readonly PromptChoice[], source: FilePreviewSource | undefined, cwd: string, signal?: AbortSignal, reviewNote?: ReviewNote) {
+  promptChoices: readonly PromptChoice[], source: FilePreviewSource | undefined, cwd: string, signal?: AbortSignal,
+  reviewNote?: ReviewNote, inspectBash?: BashApprovalInspector) {
   const { toolName, input } = event;
+  const inspectCall = inspectBash && toolName === "bash" && typeof input.command === "string" && input.command.trim()
+    ? { id: event.toolCallId, command: input.command }
+    : undefined;
+  const inspectChoice = { key: "i", label: "Inspect command" } as const;
+  const menuChoices = inspectCall ? [...promptChoices, inspectChoice] : promptChoices;
   const title = `Allow \`${singleLine(toolName)}\`?`;
   const isFileCall = toolName === "edit" || toolName === "write";
   const command = (toolName === "bash" || toolName === "powershell") && typeof input.command === "string"
@@ -620,17 +626,31 @@ function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessi
     }
     const choices = new Text("", 1, 0);
     function refresh() {
-      const lines = promptChoices.map(({ key, label }, index) =>
+      const lines = menuChoices.map(({ key, label }, index) =>
         theme.fg(index === selected ? "accent" : "text", `${index === selected ? "→" : " "} [${key}] ${label}`)
       );
       choices.setText(lines.join("\n"));
       tui.requestRender();
     }
     let closed = false;
+    let inspection: AbortController | undefined;
+    async function inspectCommand() {
+      if (!inspectBash || !inspectCall) return;
+      const controller = new AbortController();
+      inspection = controller;
+      try {
+        await inspectBash(ctx.ui, inspectCall, controller.signal);
+      } catch {
+        if (!controller.signal.aborted) ctx.ui.notify("Could not open the Bash inspector.", "warning");
+      } finally {
+        inspection = undefined;
+      }
+    }
     function dispose() {
       if (closed) return;
       closed = true;
       signal?.removeEventListener("abort", onAbort);
+      inspection?.abort();
       restoreTranscript?.();
     }
     function finish(choice?: string) {
@@ -696,7 +716,7 @@ function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessi
       invalidate: () => { heading.invalidate(); body.invalidate(); native?.invalidate(); choices.invalidate(); },
       dispose,
       handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-        if (closed || signal?.aborted) return undefined;
+        if (closed || signal?.aborted || inspection) return undefined;
         if (previewEndRow <= previewStartRow || event.y < previewStartRow || event.y >= previewEndRow) {
           return undefined;
         }
@@ -709,18 +729,23 @@ function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessi
         return undefined;
       },
       handleInput(data) {
-        if (closed || signal?.aborted) return;
-        if (kb.matches(data, "app.tools.expand")) {
+        if (closed || signal?.aborted || inspection) return;
+        if (inspectCall && matchesKey(data, inspectChoice.key)) {
+          if (!isKeyRepeat(data)) void inspectCommand();
+        } else if (kb.matches(data, "app.tools.expand")) {
           togglePreviewExpanded();
         } else if (kb.matches(data, "tui.select.cancel")) {
           finish();
         } else if (kb.matches(data, "tui.select.confirm") || data === "\n") {
-          if (!isKeyRepeat(data)) finish(promptChoices[selected]?.label);
+          if (isKeyRepeat(data)) return;
+          const choice = menuChoices[selected];
+          if (choice === inspectChoice) void inspectCommand();
+          else finish(choice?.label);
         } else if (kb.matches(data, "tui.select.up") || matchesKey(data, "k")) {
           selected = Math.max(0, selected - 1);
           refresh();
         } else if (kb.matches(data, "tui.select.down") || matchesKey(data, "j")) {
-          selected = Math.min(promptChoices.length - 1, selected + 1);
+          selected = Math.min(menuChoices.length - 1, selected + 1);
           refresh();
         } else if (handleScrollKey(data)) {
           return;
@@ -796,7 +821,8 @@ async function promptProjectPolicyLoosening(
 
 async function selectPermission(ctx: ExtensionContext, event: PermissionCall,
   isPi2Rpc: boolean, sessionDescription: string, promptChoices: readonly PromptChoice[],
-  source?: FilePreviewSource, forwarded?: ForwardedPrompt): Promise<PromptChoice | { denialReason: string } | undefined> {
+  source?: FilePreviewSource, forwarded?: ForwardedPrompt,
+  inspectBash?: BashApprovalInspector): Promise<PromptChoice | { denialReason: string } | undefined> {
   const { toolName, input } = event;
   if (forwarded?.signal.aborted) return;
   if (forwarded && forwarded.cwd !== ctx.cwd) {
@@ -807,7 +833,8 @@ async function selectPermission(ctx: ExtensionContext, event: PermissionCall,
   const matchChoice = (label: string | undefined) => label === undefined ? undefined
     : promptChoices.find((choice) => choice.label === label);
   if (ctx.mode === "tui") {
-    return matchChoice(await selectTuiPermission(ctx, event, sessionDescription, promptChoices, source, forwarded?.cwd ?? ctx.cwd, forwarded?.signal, forwarded?.reviewNote));
+    return matchChoice(await selectTuiPermission(ctx, event, sessionDescription, promptChoices, source,
+      forwarded?.cwd ?? ctx.cwd, forwarded?.signal, forwarded?.reviewNote, inspectBash));
   }
   const noteText = formatReviewNote(forwarded?.reviewNote);
   const optionsForUI = forwarded && { signal: forwarded.signal, timeout: forwarded.timeout };
@@ -1607,6 +1634,7 @@ export async function authorizeSocksListener(endpoint: string, tool: string, cwd
 
 export default function permission(pi: ExtensionAPI) {
   let readyEmitted = false;
+  let inspectBash: BashApprovalInspector | undefined;
   let lastPolicyContext: { cwd: string; trusted: boolean } | undefined;
   const aiReviewerResults = new Map<string, AiReviewerResultRecord[]>();
   activeAiReviewerResultRecorder = (record) => {
@@ -3319,7 +3347,15 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     callVersions.clear();
     if (!readyEmitted) {
       readyEmitted = true;
-      pi.events?.emit("pi-permission-groups:ready", registrationAPI);
+      const ready: PermissionGroupsReadyAPI = {
+        ...registrationAPI,
+        registerBashInspector(inspect) {
+          if (typeof inspect !== "function") throw new TypeError("Expected a Bash inspector callback.");
+          if (inspectBash) throw new Error("A Bash inspector is already registered.");
+          inspectBash = inspect;
+        },
+      };
+      pi.events?.emit("pi-permission-groups:ready", Object.freeze(ready));
     }
     const trusted = ctx.isProjectTrusted?.() === true;
     lastPolicyContext = { cwd: ctx.cwd, trusted };
@@ -4110,7 +4146,9 @@ Registered parameter schema for ${alias}: ${schema}`;
           ? await requestScopedApproval(parent!, { cwd: ctx.cwd, tool: toolName, input: previewInput, sessionDescription,
               reviewTarget: preview && guard?.target, ...(pi2DiffReview ? { pi2DiffReview: true } : {}), route: route(), ...(scope ? { scope, version: state.version } : {}), ...(toolReviewNote ? { reviewNote: toolReviewNote } : {}) }, approvalTimeoutMs, active)
           : await selectPermission(ctx, { ...event, toolName, input: stockInput, previewInput: preview ? previewInput : undefined },
-              isPi2Rpc, sessionDescription, promptChoices, replacementOwner === undefined ? previews.source(event) : undefined, { cwd: ctx.cwd, signal: active, ...(toolReviewNote ? { reviewNote: toolReviewNote } : {}) });
+              isPi2Rpc, sessionDescription, promptChoices, replacementOwner === undefined ? previews.source(event) : undefined,
+               { cwd: ctx.cwd, signal: active, ...(toolReviewNote ? { reviewNote: toolReviewNote } : {}) },
+               calledName === "bash" && !event.parentToolCallId ? inspectBash : undefined);
         const promptChoice = typeof choice === "object" && choice !== null && "action" in choice ? choice : undefined;
         const isSession = choice === sessionChoice || promptChoice?.action.kind === "session";
         if (isSession && replacementOwner !== undefined) {

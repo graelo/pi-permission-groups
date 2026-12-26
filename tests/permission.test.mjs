@@ -747,6 +747,58 @@ test("a cancelled or timed-out request discards late approvals", relayTestOption
   }
 });
 
+test("Bash inspection leaves tool approval pending and follows prompt cancellation", { timeout: 2000 }, async (t) => {
+  const inspections = [];
+  const { call, nextDialog } = setup(reviewPolicy, "tui", true, {
+    initialize(pi) {
+      pi.events.on("pi-permission-groups:ready", ({ registerBashInspector }) => {
+        registerBashInspector((ui, call, signal) => new Promise((close) => {
+          assert.equal(typeof ui.custom, "function");
+          signal.addEventListener("abort", () => close(), { once: true });
+          inspections.push({ call, signal, close });
+        }));
+      });
+      permission(pi);
+    },
+  });
+  const input = { command: "printf 'b\\na\\n'  | sort -r\n" };
+  const shown = nextDialog(t.signal);
+  let answered = false;
+  const pending = call("bash", input, { toolCallId: "inspect-1" }).then((result) => {
+    answered = true;
+    return result;
+  });
+  const dialog = await shown;
+  assert.match(dialog.render(), /\[i\] Inspect command/);
+  dialog.key("i");
+  assert.deepEqual(inspections[0].call, { id: "inspect-1", command: input.command });
+  dialog.key("i");
+  dialog.key("a");
+  await setImmediate();
+  assert.equal(inspections.length, 1);
+  assert.equal(answered, false);
+
+  inspections[0].close();
+  await setImmediate();
+  assert.equal(answered, false);
+  dialog.key("d");
+  assert.equal((await pending).block, true);
+
+  const request = new AbortController();
+  const nextShown = nextDialog(t.signal);
+  const next = call("bash", input, { toolCallId: "inspect-2" }, { signal: request.signal });
+  const nextPrompt = await nextShown;
+  const rows = nextPrompt.render().split("\n");
+  const inspectIndex = rows.filter((row) => /\[[a-z]\]/.test(row)).findIndex((row) => /\[i\] Inspect command/.test(row));
+  assert.ok(inspectIndex >= 0);
+  for (let i = 0; i < inspectIndex; i++) nextPrompt.key("j");
+  nextPrompt.key("\r");
+  assert.equal(inspections[1].call.id, "inspect-2");
+  request.abort();
+  assert.equal((await next).block, true);
+  assert.equal(inspections[1].signal.aborted, true);
+});
+
 test("forwarded TUI approvals use the ordinary preview, options, and shortcuts", relayTestOptions, async (t) => {
   const { call, nextDialog, notifications, startRelay } = setup(reviewPolicy, "tui");
   const alias = startRelay(t);

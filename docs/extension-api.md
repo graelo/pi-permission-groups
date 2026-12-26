@@ -8,6 +8,7 @@ Third-party Pi extensions can register custom policy types, immutable groups, cu
 
 - [Registration via ESM](#registration-via-esm)
 - [Registration via `pi.events`](#registration-via-pievents)
+- [Inspecting Bash in the Approval Prompt](#inspecting-bash-in-the-approval-prompt)
 - [Registering and Invoking Reviewers](#registering-and-invoking-reviewers)
 - [Evaluating Policies and Querying Runtime State](#evaluating-policies-and-querying-runtime-state)
 
@@ -62,9 +63,22 @@ Use `registerTypes([...])` to register multiple policy types atomically and `reg
 
 If your extension does not import `@brglng/pi-permission-groups/api` directly, use Pi's event bus:
 
-- **Initial registration:** Listen for `"pi-permission-groups:ready"` (emitted once on the first `session_start` before policy loading), which passes `{ registerType, registerTypes, registerGroup, registerGroups, registerReviewer, registerReviewers, listReviewers, registerSlashCommand, registerSlashCommands, listSlashCommands, review, getActivePolicy, getEnforcement, getLiveEnforcement, isTypeEnforced }`. Using `"pi-permission-groups:ready"` avoids extension load-order dependencies.
+- **Initial registration:** Listen for `"pi-permission-groups:ready"` (emitted once on the first `session_start` before policy loading), which passes `{ registerType, registerTypes, registerGroup, registerGroups, registerReviewer, registerReviewers, listReviewers, registerSlashCommand, registerSlashCommands, listSlashCommands, review, getActivePolicy, getEnforcement, getLiveEnforcement, isTypeEnforced, registerBashInspector }`. Using `"pi-permission-groups:ready"` avoids extension load-order dependencies.
 - **Post-`ready` / late registration:** Emit `"pi-permission-groups:register"` after `"pi-permission-groups:ready"` has fired with `{ types?: PolicyTypeDefinition[], reviewers?: ReviewerDefinition[], slashCommands?: SlashCommandDefinition[], groups?: Record<string, PolicyGroupInput> }`; the active policy is reloaded automatically (and rolled back if validation fails).
 - **Terminal decision observation:** Listen for `"pi-permission-groups:decision"` on `pi.events` to receive frozen `PermissionDecisionEvent` payloads (`{ requestId, kind, cwd, decision: "allow" | "deny", source: "policy" | "session-grant" | "reviewer" | "ask" | "error", tool?, toolCallId?, path?, access?, host?, socketPath?, endpoint?, command?, selection?, reviewer?, reason?, matchedPolicy?, timestamp }`) for every terminal permission decision.
+
+## Inspecting Bash in the Approval Prompt
+
+A TUI extension can call `registerBashInspector(callback)` on the
+`pi-permission-groups:ready` payload. See `PermissionGroupsReadyAPI` and
+`BashApprovalInspector` in `@brglng/pi-permission-groups/api`.
+
+When a callback is registered, the local tool approval prompt for a direct
+`bash` call offers **Inspect command** (`i`). The callback receives the
+prompt's UI, the Pi tool-call ID, the original command, and an abort signal.
+It opens its viewer over the current prompt and resolves when the viewer
+closes. The prompt stays pending until the user chooses a permission action.
+If the request ends first, the abort signal tells the viewer to close.
 
 ## Registering and Invoking Reviewers
 
